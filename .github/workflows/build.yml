@@ -36,7 +36,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install -U yt-dlp pywebview pyinstaller pillow
+        run: pip install -U "yt-dlp[default]" pywebview pyinstaller pillow
 
       - name: Record the yt-dlp version being bundled
         shell: pwsh
