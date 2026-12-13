@@ -208,6 +208,7 @@ def build(with_ffmpeg, icon, splash, console=False):
            "--onefile", "--console" if console else "--windowed", "--name", name,
            "--add-data", "ui.html" + sep + ".",
            "--collect-all", "yt_dlp",
+           "--collect-all", "yt_dlp_ejs",
            "--collect-all", "webview",
            "--hidden-import", "clr_loader",
            "--exclude-module", "matplotlib",
