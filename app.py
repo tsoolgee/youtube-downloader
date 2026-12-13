@@ -940,6 +940,13 @@ class Manager:
         return ts[-1]["url"] if ts else ""
 
     def _auth(self, ydl_opts):
+        # yt-dlp מפעיל כברירת מחדל רק את deno. בלי השורה הזו qjs שנמצא ב-PATH
+        # מתעלמים ממנו, אתגר היוטיוב לא נפתר, ו-yt-dlp מקבל רשימת פורמטים ריקה
+        # ("Requested format is not available").
+        qjs = os.path.join(BIN_DIR, _exe("qjs"))
+        rts = {"deno": {"path": None}, "node": {"path": None}}
+        rts["quickjs"] = {"path": qjs if os.path.isfile(qjs) else None}
+        ydl_opts["js_runtimes"] = rts
         cf = str(self.settings.get("cookiefile") or "").strip()
         if cf and os.path.isfile(cf):          # קובץ עוגיות עדיף - עובד בכל דפדפן
             ydl_opts["cookiefile"] = cf
