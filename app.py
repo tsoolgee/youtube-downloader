@@ -51,7 +51,7 @@ except Exception:
     _SAFE_NAME_ACTIONS = None
 
 APP_NAME = "הורדה ניידת מיוטיוב צול גאה"
-APP_VERSION = "0.0.27"
+APP_VERSION = "0.0.28"
 UPDATE_REPO = "tsoolgee/youtube-downloader"
 APP_FILENAME = APP_NAME + ".exe"      # השם שהתוכנה מתקינה את עצמה בו בעדכון
 UA = "YT-DLP-Studio/" + APP_VERSION
@@ -149,6 +149,8 @@ DEFAULT_SETTINGS = {
     "ratelimit": "",
     "cookies": "",             # ''|chrome|edge|firefox|brave|opera|vivaldi
     "cookiefile": "",          # נתיב ל-cookies.txt (עדיף על עוגיות מדפדפן)
+    "googleLogin": False,      # עוגיות מחשבון גוגל שחובר דרך חלון מובנה
+    "skipFailed": True,        # פלייליסט/ערוץ: סרטון שנכשל מדולג וממשיכים הלאה
     "proxy": "",               # http://host:port | socks5://host:port | '' = ישיר
     "template": "%(title)s.%(ext)s",
     "perItem": False,          # איכות שונה לכל הורדה (כבוי כברירת מחדל)
@@ -663,6 +665,22 @@ class Canceled(Exception):
     pass
 
 
+class _SkipLogger:
+    """אוסף שגיאות של סרטונים שדולגו (ignoreerrors) כדי להציג אותן למשתמש."""
+    def __init__(self, it):
+        self.it = it
+
+    def debug(self, msg): pass
+    def info(self, msg): pass
+    def warning(self, msg): pass
+
+    def error(self, msg):
+        m = re.sub(r"\x1b\[[0-9;]*m", "", str(msg)).replace("ERROR: ", "").strip()
+        if m:
+            self.it.skipped.append(m[:300])
+            log("דילוג בפלייליסט: " + m[:200])
+
+
 # ----------------------------------------------------------------------------- item
 class Item:
     def __init__(self, url, opts):
@@ -687,6 +705,8 @@ class Item:
         self.dlname = ""
         self.playlist_index = 0
         self.playlist_count = 0
+        self.skipped = []         # הודעות שגיאה של סרטונים שדולגו בפלייליסט
+        self.resume_from = 0      # playliststart: המשך מסרטון זה
         self.added = time.time()
         self.finished = 0
         self.cancel = False
@@ -710,6 +730,7 @@ class Item:
             "error": self.error, "errorRaw": self.error_raw,
             "filepath": self.filepath, "label": self.label(),
             "opts": self.opts, "pi": self.playlist_index, "pc": self.playlist_count,
+            "skipped": len(self.skipped), "skippedInfo": self.skipped[-15:],
         }
 
 
@@ -804,17 +825,35 @@ class Manager:
             it = self._find(iid)
             if not it or it.status not in ("error", "canceled", "done"):
                 return False
-            it.status = "pending"
-            it.cancel = False
-            it.error = ""
-            it.error_raw = ""
-            it.percent = 0.0
-            it.stage = ""
-            it.speed = 0
-            it.eta = 0
-            it.downloaded = 0
-            it.total = 0
+            self._requeue(it, resume=True)
             return True
+
+    def skip(self, iid):
+        """פלייליסט/ערוץ שנעצר על סרטון שנכשל: מדלג עליו וממשיך מהבא."""
+        with self.lock:
+            it = self._find(iid)
+            if not it or it.status not in ("error", "canceled"):
+                return False
+            self._requeue(it, resume=True, skip_one=True)
+            return True
+
+    @staticmethod
+    def _requeue(it, resume=False, skip_one=False):
+        if resume and it.opts.get("playlist") and it.playlist_index > 0:
+            it.resume_from = it.playlist_index + (1 if skip_one else 0)
+        else:
+            it.resume_from = 0
+            it.skipped = []
+        it.status = "pending"
+        it.cancel = False
+        it.error = ""
+        it.error_raw = ""
+        it.percent = 0.0
+        it.stage = ""
+        it.speed = 0
+        it.eta = 0
+        it.downloaded = 0
+        it.total = 0
 
     def remove(self, iid):
         with self.lock:
@@ -864,6 +903,7 @@ class Manager:
             "app": APP_VERSION,
             "update": UPD.snapshot(),
             "notice": NOTE.snapshot(),
+            "google": GOOGLE.snapshot(),
         }
 
     # ---------- internals
@@ -906,8 +946,11 @@ class Manager:
                         "noplaylist": not it.opts.get("playlist"),
                         "extract_flat": "in_playlist", "socket_timeout": 20}
                 self._auth(opts)
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(it.url, download=False)
+                try:
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info(it.url, download=False)
+                finally:
+                    _drop_tmp(opts)
                 # ההורדה עצמה כבר עדכנה פרטים? לא דורסים אותם
                 if not info or it.status in ("done", "error", "canceled"):
                     return
@@ -950,6 +993,10 @@ class Manager:
         cf = str(self.settings.get("cookiefile") or "").strip()
         if cf and os.path.isfile(cf):          # קובץ עוגיות עדיף - עובד בכל דפדפן
             ydl_opts["cookiefile"] = cf
+        elif GOOGLE.connected():               # חשבון גוגל מהחלון המובנה
+            jar = GOOGLE.temp_copy()
+            if jar:
+                ydl_opts["cookiefile"] = jar
         else:
             cb = self.settings.get("cookies") or ""
             if cb:
@@ -990,9 +1037,11 @@ class Manager:
         y = {
             "outtmpl": outtmpl,
             "quiet": True, "no_warnings": True, "noprogress": True,
-            "ignoreerrors": False, "retries": 10, "fragment_retries": 10,
+            "ignoreerrors": "only_download" if (o.get("playlist") and self.settings.get("skipFailed", True)) else False,
+            "logger": _SkipLogger(it), "retries": 10, "fragment_retries": 10,
             "concurrent_fragment_downloads": 4,
             "noplaylist": not o.get("playlist"),
+            **({"playliststart": int(it.resume_from)} if o.get("playlist") and it.resume_from > 1 else {}),
             "windowsfilenames": IS_WIN,
             "trim_file_name": 160,
             "overwrites": False, "continuedl": True,
@@ -1120,11 +1169,26 @@ class Manager:
 
     def _run(self, it):
         try:
-            y = self._build(it)
-            with yt_dlp.YoutubeDL(y) as ydl:
-                info = ydl.extract_info(it.url, download=True)
+            for attempt in (0, 1):
+                y = self._build(it)
+                try:
+                    with yt_dlp.YoutubeDL(y) as ydl:
+                        info = ydl.extract_info(it.url, download=True)
+                    break
+                except Exception as e:
+                    # אימות נכשל והחשבון מחובר: רענון עוגיות ברקע ונסיון נוסף אחד
+                    if (attempt == 0 and not isinstance(e, Canceled) and not it.cancel
+                            and GOOGLE.wants_retry(str(e))):
+                        log("הורדה: מרענן עוגיות גוגל ומנסה שוב")
+                        GOOGLE.refresh(wait=True)
+                        continue
+                    raise
+                finally:
+                    _drop_tmp(y)
             if it.cancel:
                 raise Canceled()
+            if info is None and it.opts.get("playlist"):
+                raise RuntimeError(it.skipped[-1] if it.skipped else "ההורדה נכשלה")
             if info:
                 it.title = info.get("title") or it.title
                 if info.get("_type") != "playlist":
@@ -1133,7 +1197,7 @@ class Manager:
                         it.filepath = rd[0]["filepath"]
             it.status = "done"
             it.percent = 100.0
-            it.stage = "הושלם"
+            it.stage = "הושלם" + (" · דולגו %d" % len(it.skipped) if it.skipped else "")
             it.speed = 0
             it.eta = 0
             it.finished = time.time()
@@ -1163,12 +1227,225 @@ class Manager:
                 self.active = max(0, self.active - 1)
 
 
+# ----------------------------------------------------------------------------- google login
+GOOGLE_JAR = os.path.join(APP_DIR, "google-cookies.txt")
+WV_STORE = os.path.join(APP_DIR, "webview")      # פרופיל WebView2 קבוע - ההתחברות נשמרת בין הפעלות
+TMP_DIR = os.path.join(APP_DIR, "tmp")
+LOGIN_URL = ("https://accounts.google.com/ServiceLogin?service=youtube"
+             "&continue=https%3A%2F%2Fwww.youtube.com%2F")
+YT_HOME = "https://www.youtube.com/"
+AUTH_COOKIES = ("SID", "__Secure-3PSID", "SAPISID", "__Secure-1PSID", "LOGIN_INFO")
+
+
+def _drop_tmp(ydl_opts):
+    """מוחק עותק זמני של קובץ העוגיות שנוצר להורדה/בדיקה."""
+    cf = ydl_opts.get("cookiefile") if isinstance(ydl_opts, dict) else None
+    if cf and os.path.dirname(os.path.abspath(cf)) == os.path.abspath(TMP_DIR):
+        try:
+            os.remove(cf)
+        except OSError:
+            pass
+
+
+def _cookie_expiry(v):
+    if v in (None, "", 0, "0"):
+        return 0
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        return int(parsedate_to_datetime(str(v)).timestamp())
+    except Exception:
+        return 0
+
+
+class GoogleAuth:
+    """חיבור לחשבון גוגל דרך חלון WebView2 מובנה. העוגיות נשאבות ממנו לקובץ
+    Netscape פרטי, והרענון שלהן רץ בחלון נסתר ברקע - בלי קובץ ידני."""
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.lock = threading.Lock()
+        self.state = "idle"        # idle | login | refreshing
+        self.msg = ""
+        try:
+            self.updated = os.path.getmtime(GOOGLE_JAR)
+        except OSError:
+            self.updated = 0
+
+    def connected(self):
+        return bool(self.settings.get("googleLogin")) and os.path.isfile(GOOGLE_JAR)
+
+    def snapshot(self):
+        return {"connected": self.connected(), "state": self.state,
+                "msg": self.msg, "updated": int(self.updated)}
+
+    def temp_copy(self):
+        try:
+            os.makedirs(TMP_DIR, exist_ok=True)
+            fd, path = tempfile.mkstemp(dir=TMP_DIR, suffix=".txt")
+            os.close(fd)
+            shutil.copyfile(GOOGLE_JAR, path)
+            return path
+        except Exception:
+            return ""
+
+    def wants_retry(self, msg):
+        m = msg.lower()
+        return self.connected() and self.state == "idle" and (
+            "not a bot" in m or "sign in" in m or "confirm you" in m or "cookies" in m)
+
+    # ---- שאיבת עוגיות מחלון
+    def _export(self, win):
+        try:
+            jar = win.get_cookies() or []
+        except Exception as e:
+            log("גוגל: קריאת עוגיות נכשלה: %s" % e)
+            return False
+        rows, names = [], set()
+        for c in jar:
+            try:
+                items = c.values() if hasattr(c, "values") else [c]
+                for m in items:
+                    dom = m["domain"] or ".youtube.com"
+                    names.add(m.key)
+                    http_only = bool(m["httponly"])
+                    rows.append("\t".join([
+                        ("#HttpOnly_" if http_only else "") + dom,
+                        "TRUE" if dom.startswith(".") else "FALSE",
+                        m["path"] or "/",
+                        "TRUE" if m["secure"] else "FALSE",
+                        str(_cookie_expiry(m["expires"])),
+                        m.key, m.value]))
+            except Exception:
+                continue
+        if not any(n in names for n in AUTH_COOKIES):
+            return False
+        os.makedirs(APP_DIR, exist_ok=True)
+        tmp = GOOGLE_JAR + ".new"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write("# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n")
+        os.replace(tmp, GOOGLE_JAR)
+        self.updated = time.time()
+        return True
+
+    # ---- התחברות: חלון גלוי
+    def login(self):
+        with self.lock:
+            if self.state != "idle":
+                return False
+            self.state, self.msg = "login", "ממתין להתחברות בחלון…"
+        threading.Thread(target=self._login, daemon=True).start()
+        return True
+
+    def _login(self):
+        ok = False
+        try:
+            from urllib.parse import urlparse
+            w = webview.create_window("התחברות לחשבון גוגל", LOGIN_URL, width=520, height=760)
+            closed = threading.Event()
+            w.events.closed += lambda *a: closed.set()
+            end = time.time() + 900
+            while not closed.is_set() and time.time() < end:
+                time.sleep(1.5)
+                try:
+                    host = urlparse(w.get_current_url() or "").hostname or ""
+                except Exception:
+                    continue
+                if host.endswith("youtube.com"):      # ההתחברות הסתיימה והוחזרנו ליוטיוב
+                    time.sleep(3.0)
+                    if self._export(w):
+                        ok = True
+                        break
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        except Exception as e:
+            log("גוגל: חלון התחברות נכשל: %s" % e)
+            self.msg = "פתיחת חלון ההתחברות נכשלה"
+        finally:
+            if ok:
+                self.settings["googleLogin"] = True
+                save_settings(self.settings)
+                self.msg = "מחובר"
+                log("גוגל: התחברות הצליחה")
+            elif not self.msg.startswith("פתיחת"):
+                self.msg = "ההתחברות לא הושלמה"
+            self.state = "idle"
+
+    # ---- רענון: חלון נסתר
+    def refresh(self, wait=False):
+        with self.lock:
+            if self.state != "idle" or not self.connected():
+                return False
+            self.state, self.msg = "refreshing", "מרענן עוגיות…"
+        t = threading.Thread(target=self._refresh, daemon=True)
+        t.start()
+        if wait:
+            t.join(60)
+        return True
+
+    def _refresh(self):
+        ok = False
+        try:
+            w = webview.create_window("", YT_HOME, hidden=True)
+            end = time.time() + 30
+            while time.time() < end:
+                time.sleep(1.0)
+                try:
+                    if w.get_current_url() and w.evaluate_js("document.readyState") == "complete":
+                        break
+                except Exception:
+                    continue
+            time.sleep(2.0)
+            ok = self._export(w)
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        except Exception as e:
+            log("גוגל: רענון נכשל: %s" % e)
+        finally:
+            self.msg = "מחובר" if ok else "ההתחברות פגה — התחבר שוב"
+            log("גוגל: רענון עוגיות %s" % ("הצליח" if ok else "נכשל"))
+            self.state = "idle"
+
+    def logout(self):
+        try:
+            os.remove(GOOGLE_JAR)
+        except OSError:
+            pass
+        for w in list(webview.windows):
+            try:
+                w.clear_cookies()
+            except Exception:
+                pass
+        self.settings["googleLogin"] = False
+        save_settings(self.settings)
+        self.updated, self.msg = 0, ""
+
+    def background_loop(self):
+        time.sleep(6.0)
+        while True:
+            if self.connected():
+                self.refresh()
+            time.sleep(4 * 3600)
+
+
 # ----------------------------------------------------------------------------- api bridge
 SETTINGS = load_settings()
 apply_ssl_policy(SETTINGS.get("insecureSSL", True))
 MGR = Manager(SETTINGS)
 UPD = Updater()
 NOTE = Notice()
+GOOGLE = GoogleAuth(SETTINGS)
+try:
+    shutil.rmtree(TMP_DIR, ignore_errors=True)      # שאריות עותקי עוגיות מהפעלה קודמת
+except Exception:
+    pass
 
 
 WIN = None          # חלון pywebview. חייב להישאר מחוץ ל-Api: אובייקט שאינו מתודה
@@ -1276,6 +1553,15 @@ class Api:
             return {"ok": MGR.update_opts(d.get("id"), d.get("opts"))}
         if path == "/api/cancel":
             return {"ok": MGR.cancel(d.get("id"))}
+        if path == "/api/skip":
+            return {"ok": MGR.skip(d.get("id"))}
+        if path == "/api/google/login":
+            return {"ok": GOOGLE.login()}
+        if path == "/api/google/refresh":
+            return {"ok": GOOGLE.refresh()}
+        if path == "/api/google/logout":
+            GOOGLE.logout()
+            return {"ok": True, "settings": SETTINGS}
         if path == "/api/retry":
             return {"ok": MGR.retry(d.get("id"))}
         if path == "/api/remove":
@@ -1433,7 +1719,10 @@ def main():
     NOTE.check_async(delay=2.0)
     threading.Thread(target=bridge_selftest, args=(win, path), daemon=True).start()
     try:
-        webview.start(debug=os.environ.get("YTS_DEBUG") == "1")
+        threading.Thread(target=GOOGLE.background_loop, daemon=True).start()
+        os.makedirs(WV_STORE, exist_ok=True)
+        webview.start(debug=os.environ.get("YTS_DEBUG") == "1",
+                      private_mode=False, storage_path=WV_STORE)
         log("סגירה: החלון נסגר כרגיל")
     except Exception:
         import traceback

@@ -602,6 +602,16 @@ body:has(.scrim.open) #clipbar{display:none !important}
       <div class="srow"><label>הגבלת מהירות</label>
         <div class="field"><input type="text" id="s_rate" placeholder="ריק = ללא הגבלה" dir="ltr"><span>2M / 500K</span></div>
       </div>
+      <div class="srow"><label>חשבון גוגל</label>
+        <div class="field" style="flex:1"><span id="gstat" class="hint" style="margin:0">לא מחובר</span></div>
+        <button class="btn sm" id="glogin">התחבר</button>
+        <button class="btn sm" id="grefresh" hidden>רענן</button>
+        <button class="btn sm" id="glogout" hidden>התנתק</button>
+      </div>
+      <p class="hint">ההתחברות נעשית בחלון מובנה, והעוגיות נשמרות ומתרעננות לבד ברקע — בלי קובץ ובלי דפדפן חיצוני. מומלץ חשבון משני: שימוש בחשבון אישי להורדות מרובות עלול להוביל לחסימה.</p>
+      <div class="srow"><label>כשל בפלייליסט</label>
+        <label class="switch"><input type="checkbox" id="s_skip"><i></i><b>דלג על סרטון שנכשל והמשך לבא</b></label>
+      </div>
       <div class="srow"><label>קובץ עוגיות</label>
         <div class="field" style="flex:1"><input type="text" id="s_cookiefile" dir="ltr" readonly placeholder="ריק = בלי עוגיות"></div>
         <button class="btn sm" id="pickcookie">בחר…</button>
@@ -830,6 +840,7 @@ function applySettingsToUI(s){
   $("#s_conc").value = s.concurrency;
   $("#s_rate").value = s.ratelimit || "";
   $("#s_cookiefile").value = s.cookiefile || "";
+  $("#s_skip").checked = s.skipFailed !== false;
   $$("#presets-cookies, .pz.ck").forEach(b => b.classList && b.classList.toggle("on", !!s.cookies && b.dataset.ck === s.cookies));
   $("#s_proxy").value = s.proxy || "";
   $("#s_tmpl").value = s.template || "";
@@ -857,6 +868,16 @@ function refreshCount(){
   const c = $("#count");
   c.textContent = n ? (n===1 ? "קישור אחד מזוהה" : n + " קישורים מזוהים") : "0 קישורים";
   c.classList.toggle("on", n>0);
+  autoPlaylist();
+}
+/* מצב פלייליסט אוטומטי: קישור פלייליסט בתיבה = דלוק, קישור רגיל = כבוי */
+const isPlaylistUrl = u => /[?&]list=|\/playlist(\?|$|\/)/i.test(u);
+function autoPlaylist(){
+  const us = urlsOf(box.value);
+  if(!us.length) return;
+  const want = us.some(isPlaylistUrl);
+  const el = $(CTRL.playlist);
+  if(el && el.checked !== want){ el.checked = want; pushSettings({playlist:want}); }
 }
 box.addEventListener("input", refreshCount);
 box.addEventListener("keydown", e => {
@@ -920,6 +941,9 @@ async function send(items){
     const added = (r && r.added) || 0;
     if(!added){ toast("שום קישור לא נוסף — נסה שוב", "er"); return; }
     box.value = ""; refreshCount();
+    /* "הורד פלייליסט מלא" חד-פעמי: אחרי הוספה לתור חוזר לכבוי, כדי שהדבקת שיר בודד לא תוריד פלייליסט */
+    const plEl = $(CTRL.playlist);
+    if(plEl && plEl.checked){ plEl.checked = false; pushSettings({playlist:false}, true); }
     toast(added === 1 ? "נוסף לתור" : added + " פריטים נוספו לתור", "ok");
     poll();
   }catch(err){
@@ -1082,6 +1106,25 @@ $$(".pz.ck").forEach(b => b.onclick = () => {
   pushSettings({cookies: val, cookiefile: ""}, true);
   $("#s_cookiefile").value = "";
 });
+$("#s_skip").addEventListener("change", e => pushSettings({skipFailed: e.target.checked}, true));
+function paintGoogle(g){
+  g = g || {};
+  const busy = !!g.state && g.state !== "idle";
+  const t = busy ? (g.msg || "…") : g.connected
+    ? "✓ מחובר" + (g.updated ? " · עודכן " + new Date(g.updated*1000).toLocaleString("he-IL") : "")
+    : (g.msg || "לא מחובר");
+  setText($("#gstat"), t);
+  $("#glogin").hidden = !!g.connected; $("#glogin").disabled = busy;
+  $("#grefresh").hidden = !g.connected; $("#grefresh").disabled = busy;
+  $("#glogout").hidden = !g.connected;
+}
+$("#glogin").onclick = async () => { await api("/api/google/login", {}).catch(()=>{}); poll(); };
+$("#grefresh").onclick = async () => { await api("/api/google/refresh", {}).catch(()=>{}); poll(); };
+$("#glogout").onclick = async () => {
+  const r = await api("/api/google/logout", {}).catch(()=>null);
+  if(r && r.settings) applySettingsToUI(r.settings);
+  toast("החשבון נותק"); poll();
+};
 $("#pickcookie").onclick = async () => {
   const r = await api("/api/cookiefile", {}).catch(()=>null);
   if(r && r.cookiefile){
@@ -1138,7 +1181,9 @@ function actionsFor(it){
     if(it.filepath){ a.push(["▶ פתיחה","פתח את הקובץ","open","wide"]); a.push(["📂","הצג בתיקייה","reveal"]); }
     return a.concat([["↻","הורד שוב","retry"],["✕","הסר","rm"]]);
   }
-  return [["↻","נסה שוב","retry"],["✎","שנה איכות","edit"],["✕","הסר","rm"]];
+  const base = [["↻","נסה שוב","retry"],["✎","שנה איכות","edit"],["✕","הסר","rm"]];
+  if(it.pi > 0 && it.opts && it.opts.playlist) base.unshift(["⏭","דלג על הסרטון שנכשל והמשך","skip"]);
+  return base;
 }
 const setText = (el, v) => { if(el && el.textContent !== v) el.textContent = v; };
 const setHidden = (el, v) => { if(el && el.hidden !== !!v) el.hidden = !!v; };
@@ -1164,6 +1209,7 @@ function paint(el, it){
   const meta = [`<span class="tag">${esc(it.label)}</span>`];
   if(it.uploader) meta.push(`<span>${esc(it.uploader)}</span>`);
   if(it.pc > 1) meta.push(`<span class="tag">פלייליסט ${it.pi||0}/${it.pc}</span>`);
+  if(it.skipped) meta.push(`<span class="tag" title="${esc((it.skippedInfo||[]).join("\n"))}">דולגו ${it.skipped}</span>`);
   if(it.status === "error" && it.error)
     meta.push(`<span class="err" title="${esc(it.errorRaw || it.error)}">${esc(it.error)}</span>`);
   const m = el.querySelector(".meta"), html = meta.join("");
@@ -1203,7 +1249,7 @@ function paint(el, it){
 }
 async function act(a, id){
   if(a === "edit"){ const it = LAST.items.find(x=>x.id===id); if(it) openEdit(it); return; }
-  const map = {cancel:"/api/cancel", retry:"/api/retry", rm:"/api/remove", open:"/api/open", reveal:"/api/reveal"};
+  const map = {cancel:"/api/cancel", retry:"/api/retry", skip:"/api/skip", rm:"/api/remove", open:"/api/open", reveal:"/api/reveal"};
   try { await api(map[a], {id}); } catch(e){ toast("הפעולה נכשלה", "er"); }
   poll();
 }
@@ -1352,6 +1398,7 @@ async function poll(){
     }
     setText($("#ver"), "גרסה " + st.app + " · yt-dlp " + st.version);
     paintPrep(st);
+    paintGoogle(st.google);
     paintUpdate(st.update || {});
     paintNotice(st.notice || {}, (st.settings || {}).noticeSeen || "");
     $("#ffchip").classList.toggle("bad", !st.ffmpeg && !st.ffmpegBusy);
