@@ -51,7 +51,7 @@ except Exception:
     _SAFE_NAME_ACTIONS = None
 
 APP_NAME = "הורדה ניידת מיוטיוב צול גאה"
-APP_VERSION = "0.0.29"
+APP_VERSION = "0.0.30"
 UPDATE_REPO = "tsoolgee/youtube-downloader"
 APP_FILENAME = APP_NAME + ".exe"      # השם שהתוכנה מתקינה את עצמה בו בעדכון
 UA = "YT-DLP-Studio/" + APP_VERSION
@@ -162,11 +162,22 @@ DEFAULT_SETTINGS = {
 }
 
 ITEM_KEYS = ("kind", "quality", "container", "acodec", "abr", "playlist",
-             "subs", "sublangs", "thumb", "metadata", "sponsorblock", "folder", "template")
+             "subs", "sublangs", "thumb", "metadata", "sponsorblock", "folder", "template",
+             "name")
 
 URL_RE = re.compile(r"(?:https?://|www\.)[^\s,;\"'<>\]\[)(]+", re.I)
 YT_ID_RE = re.compile(
     r"(?:v=|/shorts/|youtu\.be/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})")
+
+
+def clean_filename(name, limit=150):
+    """שם קובץ שהמשתמש בחר: בלי תווים אסורים ב-Windows, בלי סיומת ובלי נקודות/רווחים בסוף."""
+    n = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", str(name or ""))
+    n = re.sub(r"\s+", " ", n).strip(" .")
+    n = re.sub(r"\.(mp4|mkv|webm|mp3|m4a|opus|flac|wav)$", "", n, flags=re.I).strip(" .")
+    if re.fullmatch(r"(con|prn|aux|nul|com\d|lpt\d)", n, re.I):
+        n += "_"
+    return n[:limit].strip(" .")
 
 
 def yt_thumb(url):
@@ -787,8 +798,9 @@ class Canceled(Exception):
 
 class _SkipLogger:
     """אוסף שגיאות של סרטונים שדולגו (ignoreerrors) כדי להציג אותן למשתמש."""
-    def __init__(self, it):
+    def __init__(self, it, active=True):
         self.it = it
+        self.active = active        # רק כש-ignoreerrors פעיל השגיאה היא באמת דילוג
 
     def debug(self, msg): pass
     def info(self, msg): pass
@@ -796,7 +808,7 @@ class _SkipLogger:
 
     def error(self, msg):
         m = re.sub(r"\x1b\[[0-9;]*m", "", str(msg)).replace("ERROR: ", "").strip()
-        if m:
+        if m and self.active:
             self.it.skipped.append(m[:300])
             log("דילוג בפלייליסט: " + m[:200])
 
@@ -904,6 +916,7 @@ class Manager:
         o = {}
         for k in ITEM_KEYS:
             o[k] = raw.get(k, self.settings.get(k, DEFAULT_SETTINGS.get(k)))
+        o["name"] = clean_filename(raw.get("name"))        # שם קובץ מותאם - רק לפריט הזה
         if not o.get("folder"):
             o["folder"] = self.settings["folder"]
         if not o.get("template"):
@@ -945,7 +958,7 @@ class Manager:
             it = self._find(iid)
             if not it or it.status not in ("error", "canceled", "done"):
                 return False
-            self._requeue(it, resume=True)
+            self._requeue(it, resume=it.status in ("error", "canceled"))
             return True
 
     def skip(self, iid):
@@ -1146,19 +1159,24 @@ class Manager:
         folder = o.get("folder") or self.settings["folder"]
         os.makedirs(folder, exist_ok=True)
         tmpl = o.get("template") or "%(title)s.%(ext)s"
+        custom = clean_filename(o.get("name")).replace("%", "%%")
+        if custom and not o.get("playlist"):
+            tmpl = custom + ".%(ext)s"
         tag = self._variant_tag(it)
         if tag:
             tmpl = "[%s] %s" % (tag, tmpl)
         if o.get("playlist"):
-            tmpl = os.path.join("%(playlist_title,channel,uploader|Playlist)s",
+            # בפלייליסט השם שנבחר הוא שם התיקייה; שמות הקבצים נשארים כשמות הסרטונים
+            tmpl = os.path.join(custom or "%(playlist_title,channel,uploader|Playlist)s",
                                 "%(playlist_index|0)03d - " + tmpl)
         outtmpl = os.path.join(folder, tmpl)
+        skipping = bool(o.get("playlist") and self.settings.get("skipFailed", True))
 
         y = {
             "outtmpl": outtmpl,
             "quiet": True, "no_warnings": True, "noprogress": True,
-            "ignoreerrors": "only_download" if (o.get("playlist") and self.settings.get("skipFailed", True)) else False,
-            "logger": _SkipLogger(it), "retries": 10, "fragment_retries": 10,
+            "ignoreerrors": "only_download" if skipping else False,
+            "logger": _SkipLogger(it, skipping), "retries": 10, "fragment_retries": 10,
             "concurrent_fragment_downloads": 4,
             "noplaylist": not o.get("playlist"),
             **({"playliststart": int(it.resume_from)} if o.get("playlist") and it.resume_from > 1 else {}),
@@ -1289,6 +1307,7 @@ class Manager:
 
     def _run(self, it):
         try:
+            GOOGLE.ensure_fresh()
             for attempt in (0, 1):
                 y = self._build(it)
                 try:
@@ -1299,9 +1318,11 @@ class Manager:
                     # אימות נכשל והחשבון מחובר: רענון עוגיות ברקע ונסיון נוסף אחד
                     if (attempt == 0 and not isinstance(e, Canceled) and not it.cancel
                             and GOOGLE.wants_retry(str(e))):
-                        log("הורדה: מרענן עוגיות גוגל ומנסה שוב")
-                        GOOGLE.refresh(wait=True)
-                        continue
+                        log("הורדה: עוגיות גוגל כנראה פגו - מרענן ומנסה שוב")
+                        it.stage = "מרענן חיבור לגוגל"
+                        if GOOGLE.recover():
+                            continue
+                        raise RuntimeError("החיבור לחשבון גוגל פג — התחבר שוב בהגדרות")
                     raise
                 finally:
                     _drop_tmp(y)
@@ -1391,6 +1412,8 @@ class GoogleAuth:
         self.lock = threading.Lock()
         self.state = "idle"        # idle | login | refreshing
         self.msg = ""
+        self.last_ok = True        # תוצאת הרענון האחרון
+        self.attempted = 0         # מתי נוסה רענון לאחרונה
         try:
             self.updated = os.path.getmtime(GOOGLE_JAR)
         except OSError:
@@ -1401,6 +1424,7 @@ class GoogleAuth:
 
     def snapshot(self):
         return {"connected": self.connected(), "state": self.state,
+                "overridden": bool(str(self.settings.get("cookiefile") or "").strip()),
                 "msg": self.msg, "updated": int(self.updated)}
 
     def temp_copy(self):
@@ -1413,10 +1437,26 @@ class GoogleAuth:
         except Exception:
             return ""
 
+    AUTH_HINTS = ("not a bot", "sign in", "confirm you", "cookies", "log in", "login required",
+                  "private video", "age-restricted", "age restricted", "members-only")
+
     def wants_retry(self, msg):
+        """שגיאה שנראית כמו עוגיות שפגו - שווה לרענן ולנסות שוב."""
         m = msg.lower()
-        return self.connected() and self.state == "idle" and (
-            "not a bot" in m or "sign in" in m or "confirm you" in m or "cookies" in m)
+        return self.connected() and any(h in m for h in self.AUTH_HINTS)
+
+    def ensure_fresh(self, max_age=6 * 3600):
+        """לפני הורדה: אם העוגיות ישנות, מרעננים מראש במקום לחכות לכשל."""
+        if (self.connected() and time.time() - self.updated > max_age
+                and time.time() - self.attempted > 600):
+            self.refresh(wait=True)
+
+    def recover(self):
+        """רענון עוגיות אחרי כשל אימות. True = יש עוגיות תקינות לנסות איתן שוב."""
+        if time.time() - self.updated < 30 and self.last_ok:
+            return True            # רועננו הרגע ובכל זאת נכשל - אין טעם לרענן שוב
+        self.refresh(wait=True)
+        return self.last_ok
 
     # ---- שאיבת עוגיות מחלון
     def _export(self, win):
@@ -1444,6 +1484,8 @@ class GoogleAuth:
                 continue
         if not any(n in names for n in AUTH_COOKIES):
             return False
+        if self.state == "refreshing" and not self.settings.get("googleLogin"):
+            return False            # המשתמש התנתק בזמן שהרענון רץ
         os.makedirs(APP_DIR, exist_ok=True)
         tmp = GOOGLE_JAR + ".new"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
@@ -1504,17 +1546,22 @@ class GoogleAuth:
     # ---- רענון: חלון נסתר
     def refresh(self, wait=False):
         with self.lock:
-            if self.state != "idle" or not self.connected():
+            if not self.connected():
                 return False
-            self.state, self.msg = "refreshing", "מרענן עוגיות…"
-        t = threading.Thread(target=self._refresh, daemon=True)
-        t.start()
-        if wait:
-            t.join(60)
+            if self.state == "idle":
+                self.state, self.msg = "refreshing", "מרענן עוגיות…"
+                threading.Thread(target=self._refresh, daemon=True).start()
+            elif self.state != "refreshing":
+                return False                # חלון התחברות פתוח - לא נוגעים
+        if wait:                            # רענון כבר רץ? מחכים לו במקום להתחיל עוד אחד
+            end = time.time() + 70
+            while self.state == "refreshing" and time.time() < end:
+                time.sleep(0.5)
         return True
 
     def _refresh(self):
         ok = False
+        self.attempted = time.time()
         try:
             w = webview.create_window("", YT_HOME, hidden=True)
             end = time.time() + 30
@@ -1534,6 +1581,7 @@ class GoogleAuth:
         except Exception as e:
             log("גוגל: רענון נכשל: %s" % e)
         finally:
+            self.last_ok = ok
             self.msg = "מחובר" if ok else "ההתחברות פגה — התחבר שוב"
             log("גוגל: רענון עוגיות %s" % ("הצליח" if ok else "נכשל"))
             self.state = "idle"

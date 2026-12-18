@@ -501,7 +501,7 @@ body:has(.scrim.open) #clipbar{display:none !important}
       <button class="btn sm" id="advbtn">⋯ מתקדם</button>
       <div class="grow"></div>
       <label class="switch" title="כשמופעל — בכל הוספה תיפתח בחירת איכות נפרדת לכל קישור">
-        <input type="checkbox" id="peritem"><i></i><b>איכות נפרדת לכל הורדה</b>
+        <input type="checkbox" id="peritem"><i></i><b>איכות ושם קובץ נפרדים לכל הורדה</b>
       </label>
       <button class="btn primary" id="addbtn">הוסף לתור <span class="ic">↓</span></button>
     </div>
@@ -603,14 +603,14 @@ body:has(.scrim.open) #clipbar{display:none !important}
         <div class="field"><input type="text" id="s_rate" placeholder="ריק = ללא הגבלה" dir="ltr"><span>2M / 500K</span></div>
       </div>
       <div class="srow"><label>חשבון גוגל</label>
-        <div class="field" style="flex:1"><span id="gstat" class="hint" style="margin:0">לא מחובר</span></div>
+        <span id="gstat" style="flex:1;min-width:0;font-size:12.5px;color:var(--muted)">לא מחובר</span>
         <button class="btn sm" id="glogin">התחבר</button>
         <button class="btn sm" id="grefresh" hidden>רענן</button>
         <button class="btn sm" id="glogout" hidden title="מנתק, מוחק את הפרופיל המקומי כולו ומוחק את קובץ העוגיות">התנתק ומחק</button>
       </div>
       <p class="hint">ההתחברות נעשית בחלון מובנה, והעוגיות נשמרות ומתרעננות לבד ברקע — בלי קובץ ובלי דפדפן חיצוני. מומלץ חשבון משני: שימוש בחשבון אישי להורדות מרובות עלול להוביל לחסימה.</p>
       <div class="srow"><label>כשל בפלייליסט</label>
-        <label class="switch"><input type="checkbox" id="s_skip"><i></i><b>דלג על סרטון שנכשל והמשך לבא</b></label>
+        <label class="switch" style="flex:1"><input type="checkbox" id="s_skip"><i></i><b>דלג על סרטון שנכשל והמשך לבא</b></label>
       </div>
       <div class="srow"><label>קובץ עוגיות</label>
         <div class="field" style="flex:1"><input type="text" id="s_cookiefile" dir="ltr" readonly placeholder="ריק = בלי עוגיות"></div>
@@ -679,7 +679,7 @@ body:has(.scrim.open) #clipbar{display:none !important}
     <div class="mfoot">
       <span class="hint" id="ustatus" style="margin:0;padding:0"></span>
       <div class="grow"></div>
-      <button class="btn" data-close>אחר כך</button>
+      <button class="btn" data-close id="ulater">אחר כך</button>
       <button class="btn primary" id="udo">עדכן והפעל מחדש</button>
     </div>
   </div>
@@ -871,9 +871,13 @@ function refreshCount(){
   autoPlaylist();
 }
 /* מצב פלייליסט אוטומטי: קישור פלייליסט בתיבה = דלוק, קישור רגיל = כבוי */
-const isPlaylistUrl = u => /[?&]list=|\/playlist(\?|$|\/)/i.test(u);
+const isPlaylistUrl = u => /[?&]list=|\/playlist(\?|$|\/)|youtube\.com\/(@[^/?#]+|channel\/[^/?#]+|c\/[^/?#]+|user\/[^/?#]+)\/?(videos|shorts|streams|featured|playlists)?\/?([?#]|$)/i.test(u);
+let lastUrlSig = "";
 function autoPlaylist(){
   const us = urlsOf(box.value);
+  const sig = us.join("\n");
+  if(sig === lastUrlSig) return;      /* הקלדה שלא שינתה קישורים לא דורסת בחירה ידנית */
+  lastUrlSig = sig;
   if(!us.length) return;
   const want = us.some(isPlaylistUrl);
   const el = $(CTRL.playlist);
@@ -927,11 +931,15 @@ $$("#presets .pz").forEach(b => b.onclick = () => {
 });
 $("#advbtn").onclick = () => $("#adv").classList.toggle("open");
 
+/* בתיבה מעורבת, מצב פלייליסט חל רק על קישורי פלייליסט/ערוץ - שיר בודד לא נכנס לתיקיית "Playlist" */
+function rowOpts(o, u, n){
+  return Object.assign({}, o, {playlist: !!o.playlist && (n === 1 || isPlaylistUrl(u))});
+}
 async function addFromBox(){
   const urls = urlsOf(box.value);
   if(!urls.length){ toast("לא נמצאו קישורים תקינים", "er"); box.focus(); return; }
   if($("#peritem").checked) return openPerItem(urls);
-  await send(urls.map(u => ({url:u, opts: gather()})));
+  await send(urls.map(u => ({url:u, opts: rowOpts(gather(), u, urls.length)})));
 }
 async function send(items){
   const btn = $("#addbtn");
@@ -998,6 +1006,9 @@ function optionsHTML(o){
       <option value="320" ${b("320")}>320k</option><option value="256" ${b("256")}>256k</option>
       <option value="192" ${b("192")}>192k</option><option value="128" ${b("128")}>128k</option></select></div>
     <label class="switch"><input type="checkbox" class="pl" ${o.playlist?"checked":""}><i></i><b>פלייליסט</b></label>
+    <div class="field" style="flex:1 1 100%"><span>שם קובץ</span>
+      <input type="text" class="nm" maxlength="150" style="flex:1;max-width:none;width:100%"
+        placeholder="ריק = שם הסרטון (בפלייליסט: שם התיקייה)" value="${esc(o.name||"")}"></div>
   </div>`;
 }
 function readRow(row, base){
@@ -1005,7 +1016,8 @@ function readRow(row, base){
     kind: row.querySelector(".k .on").dataset.k,
     quality: row.querySelector(".q").value, container: row.querySelector(".c").value,
     acodec: row.querySelector(".a").value, abr: row.querySelector(".b").value,
-    playlist: row.querySelector(".pl").checked
+    playlist: row.querySelector(".pl").checked,
+    name: row.querySelector(".nm").value.trim()
   });
 }
 function wireRow(row){
@@ -1018,18 +1030,18 @@ function wireRow(row){
 let pendingMode = "add", editId = null;
 function openPerItem(urls){
   pendingMode = "add"; editId = null;
-  $("#ptitle").textContent = "איכות נפרדת לכל הורדה";
+  $("#ptitle").textContent = "הגדרות נפרדות לכל הורדה";
   $("#psub").textContent = urls.length + " קישורים — כוונן כל אחד בנפרד";
   $("#applyall").style.display = urls.length > 1 ? "" : "none";
   const base = gather();
   $("#pbody").innerHTML = urls.map((u,i) =>
-    `<div class="prow" data-url="${esc(u)}"><div class="u"><span class="n">${i+1}</span>${esc(u)}</div>${optionsHTML(base)}</div>`).join("");
+    `<div class="prow" data-url="${esc(u)}"><div class="u"><span class="n">${i+1}</span>${esc(u)}</div>${optionsHTML(rowOpts(base, u, urls.length))}</div>`).join("");
   $$("#pbody .prow").forEach(wireRow);
   $("#pmodal").classList.add("open");
 }
 function openEdit(item){
   pendingMode = "edit"; editId = item.id;
-  $("#ptitle").textContent = "שינוי איכות";
+  $("#ptitle").textContent = "שינוי איכות ושם קובץ";
   $("#psub").textContent = item.title;
   $("#applyall").style.display = "none";
   $("#pbody").innerHTML = `<div class="prow" data-url=""><div class="u">${esc(item.url)}</div>${optionsHTML(item.opts)}</div>`;
@@ -1054,7 +1066,7 @@ $("#pconfirm").onclick = async () => {
   const base = gather(), rows = $$("#pbody .prow");
   if(pendingMode === "edit"){
     await api("/api/update", {id: editId, opts: readRow(rows[0], base)});
-    toast("האיכות עודכנה", "ok");
+    toast("ההגדרות עודכנו", "ok");
   } else {
     await send(rows.map(r => ({url: r.dataset.url, opts: readRow(r, base)})));
   }
@@ -1113,7 +1125,7 @@ function paintGoogle(g){
   const t = busy ? (g.msg || "…") : g.connected
     ? "✓ מחובר" + (g.updated ? " · עודכן " + new Date(g.updated*1000).toLocaleString("he-IL") : "")
     : (g.msg || "לא מחובר");
-  setText($("#gstat"), t);
+  setText($("#gstat"), t + (g.connected && g.overridden ? " · לא בשימוש: נבחר קובץ עוגיות ידני" : ""));
   $("#glogin").hidden = !!g.connected; $("#glogin").disabled = busy;
   $("#grefresh").hidden = !g.connected; $("#grefresh").disabled = busy;
   $("#glogout").hidden = !g.connected;
@@ -1177,14 +1189,14 @@ function itemNode(){
   return el;
 }
 function actionsFor(it){
-  if(it.status === "pending") return [["✎","שנה איכות","edit"],["✕","הסר","rm"]];
+  if(it.status === "pending") return [["✎","שנה איכות או שם קובץ","edit"],["✕","הסר","rm"]];
   if(it.status === "downloading" || it.status === "processing") return [["■","עצור","cancel"]];
   if(it.status === "done"){
     const a = [];
     if(it.filepath){ a.push(["▶ פתיחה","פתח את הקובץ","open","wide"]); a.push(["📂","הצג בתיקייה","reveal"]); }
     return a.concat([["↻","הורד שוב","retry"],["✕","הסר","rm"]]);
   }
-  const base = [["↻","נסה שוב","retry"],["✎","שנה איכות","edit"],["✕","הסר","rm"]];
+  const base = [["↻","נסה שוב","retry"],["✎","שנה איכות או שם קובץ","edit"],["✕","הסר","rm"]];
   if(it.pi > 0 && it.opts && it.opts.playlist) base.unshift(["⏭","דלג על הסרטון שנכשל והמשך","skip"]);
   return base;
 }
@@ -1497,7 +1509,7 @@ async function startUpdate(){
 /* הערות שחרור של גיטהאב מגיעות ב-Markdown; מנקים לקריאה רגילה */
 function cleanNotes(t){
   return String(t || "").split(/\r?\n/)
-    .filter(l => !/^\s*\*\*Full Changelog\*\*/i.test(l))
+    .filter(l => !/^\s*\*\*Full Changelog\*\*/i.test(l) && !/(^|[^0-9a-f])[0-9a-f]{64}([^0-9a-f]|$)/i.test(l))
     .map(l => l.replace(/^#{1,6}\s*/, "")
                .replace(/^[*-]\s+/, "• ")
                .replace(/\s+by\s+@[\w-]+\s+in\s+\S+/g, "")
@@ -1511,7 +1523,7 @@ function openUpdate(){
   const list = (u.changelog && u.changelog.length)
     ? u.changelog
     : [{version: u.latest, date: "", notes: u.notes || ""}];
-  $("#udo").hidden = false;
+  $("#udo").hidden = false; $("#ulater").textContent = "אחר כך";
   $("#utitle").textContent = "גרסה " + u.latest + " זמינה";
   $("#usub").textContent = "מותקנת אצלך " + u.current +
     (list.length > 1 ? " · " + list.length + " גרסאות מאז" : "");
@@ -1536,7 +1548,7 @@ function showJustUpdated(j){
   $("#usub").textContent = j.from ? "הגרסה הקודמת: " + j.from : "";
   $("#ubody").innerHTML = `<div class="rel"><div class="top"><span class="v">${esc(j.to)}</span></div>
     <div class="txt">${esc(cleanNotes(j.notes)) || "אין פירוט לגרסה הזו"}</div></div>`;
-  $("#udo").hidden = true;
+  $("#udo").hidden = true; $("#ulater").textContent = "סגור";
   $("#umodal").classList.add("open");
 }
 $("#udo").onclick = startUpdate;
