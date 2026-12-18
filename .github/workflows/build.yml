@@ -89,6 +89,15 @@ jobs:
           Move-Item $exe.FullName "dist/YT-DLP-Studio.exe" -Force
           "{0:N1} MB" -f ((Get-Item "dist/YT-DLP-Studio.exe").Length / 1MB)
 
+      # חתימה לאימות: המעדכן שבתוך התוכנה מסרב להתקין קובץ שה-SHA-256 שלו לא תואם
+      - name: Compute SHA-256
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash "dist/YT-DLP-Studio.exe" -Algorithm SHA256).Hash
+          "$h  YT-DLP-Studio.exe" | Set-Content -Encoding ascii "dist/YT-DLP-Studio.exe.sha256"
+          "HASH=$h" >> $env:GITHUB_ENV
+          "sha256: $h"
+
       - name: Keep the build for inspection
         uses: actions/upload-artifact@v4
         with:
@@ -108,6 +117,7 @@ jobs:
             git log --no-merges --pretty=format:'• %s' "$range"
             printf '\n\n'
             printf 'מנוע yt-dlp מצורף: %s\n' "$YTDLP"
+            printf 'SHA-256: %s\n' "$HASH"
           } > notes.md
           cat notes.md
 
@@ -119,7 +129,9 @@ jobs:
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: הורדה ניידת מיוטיוב צול גאה ${{ env.VER }}
-          files: "dist/YT-DLP-Studio.exe"
+          files: |
+            dist/YT-DLP-Studio.exe
+            dist/YT-DLP-Studio.exe.sha256
           body_path: notes.md
 
       # גיטהאב חותך עברית משמות קבצים, אבל מקבל אותה בתווית -

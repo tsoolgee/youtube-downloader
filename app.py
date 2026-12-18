@@ -51,7 +51,7 @@ except Exception:
     _SAFE_NAME_ACTIONS = None
 
 APP_NAME = "הורדה ניידת מיוטיוב צול גאה"
-APP_VERSION = "0.0.28"
+APP_VERSION = "0.0.29"
 UPDATE_REPO = "tsoolgee/youtube-downloader"
 APP_FILENAME = APP_NAME + ".exe"      # השם שהתוכנה מתקינה את עצמה בו בעדכון
 UA = "YT-DLP-Studio/" + APP_VERSION
@@ -236,17 +236,23 @@ def apply_ssl_policy(insecure):
         pass
 
 
+class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """הפניה (redirect) לכתובת לא מוצפנת נחסמת - במיוחד כשמורידים קוד להרצה."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not str(newurl).lower().startswith("https://"):
+            raise urllib.error.URLError("הפניה לכתובת לא מאובטחת נחסמה")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def http_get(url, timeout=20, headers=None):
     """בקשת HTTP שלא נופלת על תעודה של סינון, ועוברת דרך הפרוקסי אם הוגדר."""
     req = urllib.request.Request(url, headers=dict({"User-Agent": UA}, **(headers or {})))
     ctx = SSL_LAX if SETTINGS.get("insecureSSL", True) else None
+    handlers = [_HttpsOnlyRedirect(), urllib.request.HTTPSHandler(context=ctx)]
     px = str(SETTINGS.get("proxy") or "").strip()
     if px:
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": px, "https": px}),
-            urllib.request.HTTPSHandler(context=ctx))
-        return opener.open(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        handlers.insert(0, urllib.request.ProxyHandler({"http": px, "https": px}))
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
 
 
 ERRORS_HE = (
@@ -499,14 +505,70 @@ def _vtuple(v):
     return tuple(int(x) for x in nums[:4]) if nums else (0,)
 
 
+ASSET_EXE = "YT-DLP-Studio.exe"            # שם קבוע בעמוד השחרור - עליו נשען המעדכן
+UPDATE_RECORD = os.path.join(APP_DIR, "update.json")
+MAX_UPDATE_BYTES = 300 * 1024 * 1024
+_HEX64 = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])")
+
+
+def _find_sha256(text):
+    m = _HEX64.search(str(text or ""))
+    return m.group(0).upper() if m else ""
+
+
+def _plain_notes(md, limit=1500):
+    """הערות שחרור (Markdown) לטקסט פשוט. שורת ה-SHA-256 מיועדת לאימות ידני ולא מוצגת."""
+    out = []
+    for raw in str(md or "").splitlines():
+        if _find_sha256(raw) or re.match(r"\s*\*\*Full Changelog\*\*", raw, re.I):
+            continue
+        l = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", raw)
+        for mark in ("**", "__", "`"):
+            l = l.replace(mark, "")
+        l = re.sub(r"^\s*#{1,6}\s*", "", l)
+        l = re.sub(r"^\s*[-*]\s+", "• ", l).strip()
+        if l or (out and out[-1]):
+            out.append(l)
+    text = "\n".join(out).strip()
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def _net_error(e):
+    """הודעה מובנת במקום שגיאת רשת גולמית."""
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code in (403, 429):
+            return "גיטהאב הגביל זמנית את מספר הבדיקות מהרשת הזו. אפשר לנסות שוב בעוד שעה"
+        if e.code == 404:
+            return "עדיין לא פורסמה גרסה להורדה"
+        return "שרת העדכונים החזיר שגיאה %d" % e.code
+    if isinstance(e, (urllib.error.URLError, OSError, TimeoutError)):
+        return "אין חיבור לאינטרנט, או שהגישה לגיטהאב חסומה ברשת הזו"
+    return str(e)[:180]
+
+
 class Updater:
-    """בודק גרסה חדשה בגיטהאב ומחליף את ה-EXE בעצמו."""
+    """בודק גרסה חדשה בגיטהאב, מאמת SHA-256 ומחליף את ה-EXE בעצמו."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.state = {"current": APP_VERSION, "latest": "", "available": False,
                       "url": "", "notes": "", "changelog": [], "busy": False,
-                      "percent": 0.0, "error": "", "checked": False, "frozen": FROZEN}
+                      "percent": 0.0, "error": "", "checked": False, "frozen": FROZEN,
+                      "sha256": "", "size": 0, "date": "", "justUpdated": None}
+        self._take_record()
+
+    def _take_record(self):
+        """אחרי עדכון: מציגים פעם אחת מה השתנה. נקרא ונמחק, גם אם העדכון לא הצליח."""
+        try:
+            with open(UPDATE_RECORD, "r", encoding="utf-8") as f:
+                rec = json.load(f)
+            os.remove(UPDATE_RECORD)
+            if _vtuple(rec.get("to")) == _vtuple(APP_VERSION):     # רק אם באמת רצה הגרסה החדשה
+                self.state["justUpdated"] = {"from": str(rec.get("from") or ""),
+                                             "to": str(rec.get("to") or ""),
+                                             "notes": str(rec.get("notes") or "")}
+        except Exception:
+            pass
 
     def snapshot(self):
         with self.lock:
@@ -531,28 +593,48 @@ class Updater:
 
             newest = rels[0]
             tag = str(newest.get("tag_name") or newest.get("name") or "")
-            asset = ""
-            for a in newest.get("assets") or []:
-                if str(a.get("name", "")).lower().endswith(".exe"):
-                    asset = a.get("browser_download_url") or ""
-                    break
+            assets = [a for a in (newest.get("assets") or []) if isinstance(a, dict)]
+            by_name = {str(a.get("name") or ""): a for a in assets}
+            exe = by_name.get(ASSET_EXE) or next(
+                (a for a in assets if str(a.get("name", "")).lower().endswith(".exe")), None)
+            asset = (exe or {}).get("browser_download_url") or ""
 
             # כל מה שהשתנה מהגרסה שרצה כאן ועד החדשה ביותר
             mine = _vtuple(APP_VERSION)
             changelog = [{"version": str(x.get("tag_name") or "").lstrip("vV"),
                           "date": str(x.get("published_at") or "")[:10],
-                          "notes": (x.get("body") or "").strip()[:1500]}
+                          "notes": _plain_notes(x.get("body"))}
                          for x in rels if _vtuple(x.get("tag_name")) > mine][:20]
 
             newer = bool(asset) and _vtuple(tag) > mine
+            sha, err = "", ""
+            if newer:
+                # חתימה מהנכס עצמו (digest של גיטהאב) וגם מקובץ .sha256; אם שתיהן קיימות - חייבות להיות זהות
+                dg = str((exe or {}).get("digest") or "")
+                from_api = dg[7:].upper() if dg.lower().startswith("sha256:") and _find_sha256(dg) else ""
+                from_file = ""
+                ha = by_name.get(str((exe or {}).get("name") or "") + ".sha256")
+                if ha and ha.get("browser_download_url"):
+                    try:
+                        with http_get(ha["browser_download_url"], timeout=20) as hr:
+                            from_file = _find_sha256(hr.read(4096).decode("utf-8", "replace"))
+                    except Exception:
+                        from_file = ""
+                if from_api and from_file and from_api != from_file:
+                    err = "חתימות ה-SHA-256 של הגרסה החדשה לא תואמות — העדכון נחסם"
+                sha = from_file or from_api or _find_sha256(newest.get("body"))
+                if not sha and not err:
+                    err = "לגרסה החדשה אין חתימת SHA-256 לאימות. אפשר להוריד ידנית מעמוד השחרורים"
             with self.lock:
                 self.state.update({"latest": tag.lstrip("vV"), "url": asset,
-                                   "notes": (newest.get("body") or "").strip()[:1500],
-                                   "changelog": changelog,
-                                   "available": newer, "checked": True, "error": ""})
+                                   "notes": _plain_notes(newest.get("body")),
+                                   "changelog": changelog, "sha256": sha,
+                                   "size": int((exe or {}).get("size") or 0),
+                                   "date": str(newest.get("published_at") or "")[:10],
+                                   "available": newer and not err, "checked": True, "error": err})
         except Exception as e:
             with self.lock:
-                self.state.update({"checked": True, "error": str(e)[:180]})
+                self.state.update({"checked": True, "error": _net_error(e)})
 
     def run_async(self):
         with self.lock:
@@ -563,45 +645,73 @@ class Updater:
             if not FROZEN:
                 return False, "עדכון עצמי זמין רק בגרסת ה-EXE"
             self.state.update({"busy": True, "percent": 0.0, "error": ""})
-            url = self.state["url"]
-        threading.Thread(target=self._install, args=(url,), daemon=True).start()
+            url, sha, size = self.state["url"], self.state["sha256"], self.state["size"]
+        threading.Thread(target=self._install, args=(url, sha, size), daemon=True).start()
         return True, ""
 
-    def _install(self, url):
+    def _install(self, url, sha="", size=0):
         tmp = os.path.join(tempfile.gettempdir(), "yts_update_%s.exe" % uuid.uuid4().hex[:8])
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
-                total = int(r.headers.get("Content-Length") or 0)
+            # בלי חתימה אי אפשר להבדיל בין קובץ תקין לקובץ פגום או מוחלף - לא מתקינים
+            if len(sha) != 64:
+                raise RuntimeError("לגרסה החדשה אין חתימת SHA-256 לאימות")
+            from urllib.parse import urlparse
+            u = urlparse(url)
+            if u.scheme != "https" or u.hostname != "github.com" or \
+                    not u.path.startswith("/%s/releases/download/" % UPDATE_REPO):
+                raise RuntimeError("כתובת ההורדה אינה מהמאגר הרשמי")
+            cap = min(MAX_UPDATE_BYTES, int(size * 1.2) + 1024 if size else MAX_UPDATE_BYTES)
+            digest = hashlib.sha256()
+            with http_get(url, timeout=60) as r, open(tmp, "wb") as f:
+                total = int(r.headers.get("Content-Length") or 0) or size
                 done = 0
                 while True:
                     chunk = r.read(262144)
                     if not chunk:
                         break
-                    f.write(chunk)
+                    if done == 0 and chunk[:2] != b"MZ":
+                        raise RuntimeError("הקובץ שהורד אינו תוכנה תקינה")
                     done += len(chunk)
+                    if done > cap:
+                        raise RuntimeError("הקובץ שהורד גדול מהצפוי")
+                    f.write(chunk)
+                    digest.update(chunk)
                     if total:
                         with self.lock:
                             self.state["percent"] = min(99.0, done * 100.0 / total)
-            if os.path.getsize(tmp) < 1024 * 1024:
-                raise RuntimeError("הקובץ שהתקבל פגום")
+            if os.path.getsize(tmp) < 1024 * 1024 or (size and os.path.getsize(tmp) != size):
+                raise RuntimeError("הקובץ שהתקבל פגום או חלקי")
+            if digest.hexdigest().upper() != sha.upper():
+                raise RuntimeError("הקובץ שהורד לא עבר את בדיקת SHA-256")
             with self.lock:
                 self.state["percent"] = 100.0
+                rec = {"from": APP_VERSION, "to": self.state["latest"], "notes": self.state["notes"]}
+            try:
+                os.makedirs(APP_DIR, exist_ok=True)
+                with open(UPDATE_RECORD, "w", encoding="utf-8") as f:
+                    json.dump(rec, f, ensure_ascii=False)
+            except Exception:
+                pass
             old = os.path.abspath(sys.executable)
             target = (old if SETTINGS.get("keepExeName", False)
                       else os.path.join(os.path.dirname(old), APP_FILENAME))
             log("עדכון: מתקין %s -> %s" % (os.path.basename(old), os.path.basename(target)))
-            self._swap(tmp, target, old)
+            self._swap(tmp, target, old, sha)
         except Exception as e:
             try:
                 os.remove(tmp)
             except Exception:
                 pass
+            try:
+                os.remove(UPDATE_RECORD)
+            except Exception:
+                pass
+            log("עדכון: נכשל - %s" % e)
             with self.lock:
-                self.state.update({"busy": False, "error": str(e)[:180]})
+                self.state.update({"busy": False, "error": _net_error(e)})
 
     @staticmethod
-    def _swap(new, target, old=None):
+    def _swap(new, target, old=None, sha=""):
         """סקריפט חיצוני מחליף את הקובץ אחרי שהתוכנה נסגרת, ומפעיל מחדש מהשם החדש.
         אם השם השתנה - הקובץ הישן נמחק, אחרת יישארו שתי תוכנות באותה תיקייה."""
         old = old or target
@@ -613,7 +723,14 @@ class Updater:
             "try {",
             "  Wait-Process -Id %d -Timeout 90 -ErrorAction SilentlyContinue" % os.getpid(),
             "  Start-Sleep -Milliseconds 700",
-            "  Copy-Item -LiteralPath '%s' -Destination '%s' -Force" % (q(new), q(target)),
+            "  $ok = $false",
+            "  for ($i = 0; $i -lt 20 -and -not $ok; $i++) {",
+            "    try { Copy-Item -LiteralPath '%s' -Destination '%s' -Force -ErrorAction Stop; $ok = $true }"
+            " catch { Start-Sleep -Milliseconds 500 }" % (q(new), q(target)),
+            "  }",
+            "  if (-not $ok) { throw 'לא ניתן היה להחליף את קובץ התוכנה' }",
+            "  if ('%s' -ne '' -and (Get-FileHash -LiteralPath '%s' -Algorithm SHA256).Hash -ne '%s') "
+            "{ throw 'אימות SHA-256 אחרי ההעתקה נכשל' }" % (q(sha), q(target), q(sha)),
             "  if ('%s' -ne '%s') { Remove-Item -LiteralPath '%s' -Force -ErrorAction SilentlyContinue }"
             % (q(old), q(target), q(old)),
             "  Remove-Item -LiteralPath '%s' -Force -ErrorAction SilentlyContinue" % q(new),
@@ -624,6 +741,9 @@ class Updater:
             "} catch {",
             "  Add-Content -LiteralPath '%s' -Encoding utf8 -Value \"$(&$stamp)  עדכון נכשל: $($_.Exception.Message)\""
             % q(LOG_PATH),
+            "  Remove-Item -LiteralPath '%s' -Force -ErrorAction SilentlyContinue" % q(UPDATE_RECORD),
+            # העדכון נכשל: מחזירים את הגרסה הקודמת לחיים במקום להשאיר את המשתמש בלי תוכנה
+            "  if (Test-Path -LiteralPath '%s') { Start-Process -FilePath '%s' }" % (q(old), q(old)),
             "}",
             "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue",
         ]
@@ -1231,6 +1351,7 @@ class Manager:
 GOOGLE_JAR = os.path.join(APP_DIR, "google-cookies.txt")
 WV_STORE = os.path.join(APP_DIR, "webview")      # פרופיל WebView2 קבוע - ההתחברות נשמרת בין הפעלות
 TMP_DIR = os.path.join(APP_DIR, "tmp")
+WV_WIPE_MARK = os.path.join(APP_DIR, "wipe-webview.flag")
 LOGIN_URL = ("https://accounts.google.com/ServiceLogin?service=youtube"
              "&continue=https%3A%2F%2Fwww.youtube.com%2F")
 YT_HOME = "https://www.youtube.com/"
@@ -1354,6 +1475,10 @@ class GoogleAuth:
                     host = urlparse(w.get_current_url() or "").hostname or ""
                 except Exception:
                     continue
+                try:      # אין סרגל כתובת בחלון - הכתובת האמיתית מוצגת בכותרת
+                    w.set_title("התחברות לגוגל · " + (host or "…"))
+                except Exception:
+                    pass
                 if host.endswith("youtube.com"):      # ההתחברות הסתיימה והוחזרנו ליוטיוב
                     time.sleep(3.0)
                     if self._export(w):
@@ -1426,6 +1551,11 @@ class GoogleAuth:
         self.settings["googleLogin"] = False
         save_settings(self.settings)
         self.updated, self.msg = 0, ""
+        try:      # הפרופיל נעול בזמן ריצה - נמחק כולו בהפעלה הבאה
+            os.makedirs(APP_DIR, exist_ok=True)
+            open(WV_WIPE_MARK, "w").close()
+        except OSError:
+            pass
 
     def background_loop(self):
         time.sleep(6.0)
@@ -1720,6 +1850,12 @@ def main():
     threading.Thread(target=bridge_selftest, args=(win, path), daemon=True).start()
     try:
         threading.Thread(target=GOOGLE.background_loop, daemon=True).start()
+        if os.path.isfile(WV_WIPE_MARK):
+            shutil.rmtree(WV_STORE, ignore_errors=True)
+            try:
+                os.remove(WV_WIPE_MARK)
+            except OSError:
+                pass
         os.makedirs(WV_STORE, exist_ok=True)
         webview.start(debug=os.environ.get("YTS_DEBUG") == "1",
                       private_mode=False, storage_path=WV_STORE)

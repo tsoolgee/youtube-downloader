@@ -606,7 +606,7 @@ body:has(.scrim.open) #clipbar{display:none !important}
         <div class="field" style="flex:1"><span id="gstat" class="hint" style="margin:0">לא מחובר</span></div>
         <button class="btn sm" id="glogin">התחבר</button>
         <button class="btn sm" id="grefresh" hidden>רענן</button>
-        <button class="btn sm" id="glogout" hidden>התנתק</button>
+        <button class="btn sm" id="glogout" hidden title="מנתק, מוחק את הפרופיל המקומי כולו ומוחק את קובץ העוגיות">התנתק ומחק</button>
       </div>
       <p class="hint">ההתחברות נעשית בחלון מובנה, והעוגיות נשמרות ומתרעננות לבד ברקע — בלי קובץ ובלי דפדפן חיצוני. מומלץ חשבון משני: שימוש בחשבון אישי להורדות מרובות עלול להוביל לחסימה.</p>
       <div class="srow"><label>כשל בפלייליסט</label>
@@ -1118,12 +1118,15 @@ function paintGoogle(g){
   $("#grefresh").hidden = !g.connected; $("#grefresh").disabled = busy;
   $("#glogout").hidden = !g.connected;
 }
-$("#glogin").onclick = async () => { await api("/api/google/login", {}).catch(()=>{}); poll(); };
+$("#glogin").onclick = async () => {
+  if(!confirm("ההתחברות נעשית בחלון מובנה בלי סרגל כתובת (הכתובת מוצגת בכותרת החלון).\n" +
+    "מומלץ להתחבר עם חשבון גוגל משני, לא עם החשבון האישי הראשי.\n\nלהמשיך?")) return;
+  await api("/api/google/login", {}).catch(()=>{}); poll(); };
 $("#grefresh").onclick = async () => { await api("/api/google/refresh", {}).catch(()=>{}); poll(); };
 $("#glogout").onclick = async () => {
   const r = await api("/api/google/logout", {}).catch(()=>null);
   if(r && r.settings) applySettingsToUI(r.settings);
-  toast("החשבון נותק"); poll();
+  toast("החשבון נותק והפרופיל יימחק בהפעלה הבאה. לביטול מלא: חשבון גוגל ← אבטחה ← המכשירים שלך", "ok"); poll();
 };
 $("#pickcookie").onclick = async () => {
   const r = await api("/api/cookiefile", {}).catch(()=>null);
@@ -1400,6 +1403,7 @@ async function poll(){
     paintPrep(st);
     paintGoogle(st.google);
     paintUpdate(st.update || {});
+    showJustUpdated((st.update || {}).justUpdated);
     paintNotice(st.notice || {}, (st.settings || {}).noticeSeen || "");
     $("#ffchip").classList.toggle("bad", !st.ffmpeg && !st.ffmpegBusy);
     setText($("#fftxt"), st.ffmpeg ? "FFmpeg פעיל" : (st.ffmpegBusy ? "מכין FFmpeg…" : "FFmpeg חסר"));
@@ -1507,6 +1511,7 @@ function openUpdate(){
   const list = (u.changelog && u.changelog.length)
     ? u.changelog
     : [{version: u.latest, date: "", notes: u.notes || ""}];
+  $("#udo").hidden = false;
   $("#utitle").textContent = "גרסה " + u.latest + " זמינה";
   $("#usub").textContent = "מותקנת אצלך " + u.current +
     (list.length > 1 ? " · " + list.length + " גרסאות מאז" : "");
@@ -1522,6 +1527,18 @@ function openUpdate(){
   paintUpdate(u);
 }
 $("#updchip").onclick = openUpdate;
+/* אחרי עדכון: חלון "מה חדש" פעם אחת */
+let shownJU = false;
+function showJustUpdated(j){
+  if(shownJU || !j || !j.to) return;
+  shownJU = true;
+  $("#utitle").textContent = "התוכנה עודכנה לגרסה " + j.to;
+  $("#usub").textContent = j.from ? "הגרסה הקודמת: " + j.from : "";
+  $("#ubody").innerHTML = `<div class="rel"><div class="top"><span class="v">${esc(j.to)}</span></div>
+    <div class="txt">${esc(cleanNotes(j.notes)) || "אין פירוט לגרסה הזו"}</div></div>`;
+  $("#udo").hidden = true;
+  $("#umodal").classList.add("open");
+}
 $("#udo").onclick = startUpdate;
 $("#openlog").onclick = () => api("/api/log/open", {}).catch(()=>{});
 $("#checkupd").onclick = async () => {
