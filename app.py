@@ -51,7 +51,7 @@ except Exception:
     _SAFE_NAME_ACTIONS = None
 
 APP_NAME = "הורדה ניידת מיוטיוב צול גאה"
-APP_VERSION = "0.0.30"
+APP_VERSION = "0.0.31"
 UPDATE_REPO = "tsoolgee/youtube-downloader"
 APP_FILENAME = APP_NAME + ".exe"      # השם שהתוכנה מתקינה את עצמה בו בעדכון
 UA = "YT-DLP-Studio/" + APP_VERSION
@@ -760,9 +760,15 @@ class Updater:
         ]
         with open(ps, "w", encoding="utf-8-sig") as f:
             f.write("\r\n".join(lines) + "\r\n")
+        # הסביבה של PyInstaller (_MEIPASS2, _PYI_*) עוברת בירושה לסקריפט ומשם לתוכנה החדשה,
+        # שחושבת שהיא תהליך-בן ומחפשת את תיקיית החילוץ של הישנה - שכבר נמחקה.
+        # התוצאה: שגיאה בהפעלה הראשונה אחרי העדכון. מנקים אותה ומבקשים איפוס מלא.
+        env = {k: v for k, v in os.environ.items()
+               if not k.upper().startswith(("_MEI", "_PYI"))}
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                           "-WindowStyle", "Hidden", "-File", ps],
-                         creationflags=0x08000000 if IS_WIN else 0)
+                         env=env, creationflags=0x08000000 if IS_WIN else 0)
         try:
             for w in list(webview.windows):
                 w.destroy()
@@ -1222,7 +1228,9 @@ class Manager:
             if not has_ff:
                 y["format"] = "b%s[ext=mp4]/b%s/b" % (hc, hc)
             elif cont == "mp4":
-                y["format"] = "bv*%s[ext=mp4]+ba[ext=m4a]/bv*%s+ba/b%s/b" % (hc, hc, hc)
+                # bv ולא bv*: עם המיון לפי acodec:aac, bv* מעדיף את פורמט 18 (וידאו+אודיו
+                # משולבים, 360p בלבד) על פני וידאו נפרד באיכות מלאה - והתוצאה מפוקסלת.
+                y["format"] = "bv%s[ext=mp4]+ba[ext=m4a]/bv*%s+ba/b%s/b" % (hc, hc, hc)
                 y["merge_output_format"] = "mp4"
                 # H.264/AAC מתנגן בכל נגן; בלי זה יוטיוב מגיש AV1
                 y["format_sort"] = ["vcodec:h264", "acodec:aac"]
